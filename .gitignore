@@ -18,3 +18,11 @@ ml/gp
 ml/ac/*
 ml/gp/*
 
+.venv/
+CHP040.edf
+CHP040.pkl
+CHP040.hypnodensity.*
+CHP040.hypnogram.*
+CHP040.diagnosis.*
+ml/modern/
+fresh-validation/

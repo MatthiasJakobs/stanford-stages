@@ -2,13 +2,60 @@
 
 Automated sleep staging scoring and narcolepsy identification.
 
-## Instructions
+## Modern TensorFlow inference
 
-Software requirements and instructions can be found [here](
-https://docs.google.com/document/d/e/2PACX-1vTvin7Gdn7FN9-2NbAQKgnApR6F73en46cTFYosxCMlgFgp3pMqSJgDthaCghrfAGIZ_BoKThb4bHtt/pub).
+This branch runs the published 16-model inference ensemble on TensorFlow 2 and
+Keras, with Apple Silicon GPU acceleration through `tensorflow-metal`.
+The supported Python version is 3.12, the newest version with official Apple
+Metal wheels for this TensorFlow stack. CPU inference is also supported.
 
-**NOTE**: The currently supported version of Python is >= 3.6. Previous versions of Python have been shown to yield erroneous results. We are actively looking into this issue.
+From the repository root, create the environment and install dependencies:
 
+```sh
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+```
+
+Download or copy the original `ml/ac` and `ml/gp` directories as described below.
+Convert all 16 network checkpoints and 80 Gaussian-process folds once:
+
+```sh
+.venv/bin/python convert_weights.py
+```
+
+The converted files are written under `ml/modern/`. They contain the inference
+parameters as NumPy arrays, including the batch normalization moving statistics,
+reordered Keras LSTM gates and original forget bias, and GPflow variational
+parameters. The application loads these files automatically. It can also read
+and convert the original checkpoint files at runtime. The GP prediction uses
+float64 SciPy linear algebra on the CPU to preserve the original GP equations.
+
+Run the example patient using:
+
+```sh
+sh verify_chp_040.sh /path/to/CHP040.edf
+```
+
+The existing JSON command-line arguments and output filenames are supported.
+The script defaults to `CHP040.edf` in the current directory and uses the new
+virtual environment. Use a copy of the EDF and its preprocessing cache when
+comparing with a legacy run because outputs are saved alongside the input EDF.
+For a fresh staging run, ensure there is no existing hypnodensity cache.
+
+The original preprocessing, feature extraction, ensemble scaling, and 1000-epoch
+recurrent state reset are preserved. The convolution kernels have depth one,
+so the port uses equivalent 2D convolutions on independent epochs in bounded
+batches, allowing Metal acceleration without changing the recurrent sequence.
+
+Validate numerical conversion against the original checkpoint operations:
+
+```sh
+.venv/bin/python compare_checkpoint.py
+```
+
+The example score for all models is `0.1658`, as reported by the original
+repository. The converted networks were verified against original 3D
+convolution and BasicLSTMCell equations on deterministic test data.
 
 # Initial configuration
 

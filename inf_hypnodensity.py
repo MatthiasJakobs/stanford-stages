@@ -18,7 +18,6 @@ import pyedflib
 import pywt  # wavelet entropy
 import scipy.io as sio  # for noise level
 import scipy.signal as signal  # for edf channel sampling and filtering
-import tensorflow as tf
 from scipy.fftpack import fft, ifft, irfft, fftshift
 
 from inf_config import ACConfig
@@ -233,7 +232,7 @@ class Hypnodensity(object):
                     myprint('v')
                     self.loaded_channels[ch] *= 1e6
 
-                fs = int(self.edf.samplefrequency(self.channels_used[ch]))
+                fs = int(self.edf.getSampleFrequency(self.channels_used[ch]))
                 # fs = Decimal(fs).quantize(Decimal('.0001'), rounding=ROUND_DOWN)
                 print('fs', fs)
 
@@ -371,11 +370,10 @@ class Hypnodensity(object):
 
         dat = np.expand_dims(dat[:, :n_seg * ac_config.segsize], 0)
 
-        num_batches = np.int(
+        num_batches = int(
             np.ceil(np.divide(dat.shape[2], (ac_config.eval_nseg_atonce * ac_config.segsize), dtype='float')))
 
-        Nextra = np.int(np.ceil(num_batches * ac_config.eval_nseg_atonce * ac_config.segsize) % dat.shape[2])
-        # why not:    Nextra = num_batches * ac_config.eval_nseg_atonce * ac_config.segsize - dat.shape[2]
+        Nextra = num_batches * ac_config.eval_nseg_atonce * ac_config.segsize - dat.shape[2]
 
         # fill remaining (nExtra) values with the mean value of each column
         meanF = np.mean(np.mean(dat, 2), 0) * np.ones([1, Nextra, dat.shape[1]])
@@ -389,36 +387,14 @@ class Hypnodensity(object):
 
     def run(dat, ac_config):
 
-        with tf.Graph().as_default() as g:
-            m = SCModel(ac_config)
-            s = tf.train.Saver(tf.global_variables())
-
-            # print("AC config hypnodensity path",ac_config.hypnodensity_model_dir)
-
-            with tf.Session(config=tf.ConfigProto(log_device_placement=False)) as session:
-                ckpt = tf.train.get_checkpoint_state(ac_config.hypnodensity_model_dir)
-
-                s.restore(session, ckpt.model_checkpoint_path)
-
-                state = np.zeros([1, ac_config.num_hidden * 2])
-
-                dat, Nextra, prediction, num_batches = Hypnodensity.segment(dat, ac_config)
-                for i in range(num_batches):
-                    x = dat[:, i * ac_config.eval_nseg_atonce * ac_config.segsize:(i + 1) * ac_config.eval_nseg_atonce * ac_config.segsize,:]
-
-                    est, _ = session.run([m.logits, m.final_state], feed_dict={
-                        m.features: x,
-                        m.targets: np.ones([ac_config.eval_nseg_atonce * ac_config.segsize, 5]),
-                        m.mask: np.ones(ac_config.eval_nseg_atonce * ac_config.segsize),
-                        m.batch_size: np.ones([1]),
-                        m.initial_state: state
-                    })
-
-                    prediction[i * ac_config.eval_nseg_atonce:(i + 1) * ac_config.eval_nseg_atonce, :] = est
-
-                prediction = prediction[:-int(Nextra / ac_config.segsize), :]
-
-                return prediction
+        model = SCModel(ac_config)
+        dat, Nextra, prediction, num_batches = Hypnodensity.segment(dat, ac_config)
+        step = ac_config.eval_nseg_atonce * ac_config.segsize
+        for i in range(num_batches):
+            x = dat[:, i * step:(i + 1) * step, :]
+            # The legacy implementation resets LSTM state every 1000 epochs.
+            prediction[i * ac_config.eval_nseg_atonce:(i + 1) * ac_config.eval_nseg_atonce] = model.logits(x)
+        return prediction[:len(prediction) - Nextra // ac_config.segsize]
 
 
 class HypnodensityFeatures(object):  # <-- extract_features

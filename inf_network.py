@@ -1,209 +1,98 @@
-import inf_convolution as sc_conv
+from pathlib import Path
 
+import numpy as np
 import tensorflow as tf
-import pdb
 
 
-class SCModel(object):
+def convert_checkpoint(checkpoint):
+    reader = tf.train.load_checkpoint(checkpoint)
+    converted = {}
+    for modality in ('eeg', 'eog', 'emg'):
+        for i in range(1, 6):
+            name = f'conv{i}{modality}'
+            prefix = f'{name}/{name}'
+            moments = f'{prefix}/{name}/moments'
+            converted[f'{name}/weights'] = reader.get_tensor(f'{name}/weights')[0]
+            converted[f'{name}/bias'] = reader.get_tensor(f'{name}/biases')
+            converted[f'{name}/beta'] = reader.get_tensor(f'{prefix}/beta')
+            converted[f'{name}/gamma'] = reader.get_tensor(f'{prefix}/gamma')
+            converted[f'{name}/mean'] = reader.get_tensor(f'{moments}/Squeeze/ExponentialMovingAverage')
+            converted[f'{name}/variance'] = reader.get_tensor(f'{moments}/Squeeze_1/ExponentialMovingAverage')
 
-    def __init__(self, ac_config):
-        self.is_training = ac_config.is_training
-        # Placeholders
+    # BasicLSTMCell stores gates in i,j,f,o order, Keras uses i,f,c,o.
+    kernel = reader.get_tensor('hidden_hidden/rnn/basic_lstm_cell/kernel')
+    bias = reader.get_tensor('hidden_hidden/rnn/basic_lstm_cell/bias')
+    hidden = bias.size // 4
+    order = np.concatenate([np.arange(i * hidden, (i + 1) * hidden) for i in (0, 2, 1, 3)])
+    kernel = kernel[:, order]
+    bias = bias[order]
+    bias[hidden:2 * hidden] += 1.0
+    converted['lstm/kernel'] = kernel[:-hidden]
+    converted['lstm/recurrent_kernel'] = kernel[-hidden:]
+    converted['lstm/bias'] = bias
+    converted['output/weights'] = reader.get_tensor('hidden_output/weights')
+    converted['output/bias'] = reader.get_tensor('hidden_output/biases')
+    return converted
 
-        self._features = tf.placeholder(tf.float32, [None, None, ac_config.num_features], name='ModelInput')
-        self._targets = tf.placeholder(tf.float32, [None, ac_config.num_classes], name='ModelOutput')
-        self._mask = tf.placeholder(tf.float32, [None], name='ModelWeights')
 
-        self._batch_size = tf.placeholder(tf.int32, name='BatchSize')
-        self._learning_rate = tf.placeholder(tf.float32, name='LearningRate')
-
-        batch_size_int = tf.reshape(self._batch_size, [])
-
-        if ac_config.lstm:
-            self._initial_state = tf.placeholder_with_default(
-                tf.zeros([batch_size_int, ac_config.num_hidden * 2], dtype=tf.float32), [None, ac_config.num_hidden * 2],
-                name='InitialState')
-
-        # Layer in
-        with tf.variable_scope('input_hidden') as scope:
-            inputs = self._features
-            inputs = tf.reshape(inputs, shape=[batch_size_int, -1, ac_config.segsize, ac_config.num_features])
-
-        hidden_eeg = sc_conv.main(inputs[:, :, :, :400], ac_config, 'eeg', batch_size_int)
-        hidden_eog = sc_conv.main(inputs[:, :, :, 400:1600], ac_config, 'eog', batch_size_int)
-        hidden_emg = sc_conv.main(inputs[:, :, :, 1600:], ac_config, 'emg', batch_size_int)
-
-        # For debugging
-        # pdb.set_trace()
-        if tf.__version__ < '1.0':
-            hidden_combined = tf.concat(2, [hidden_eeg, hidden_eog, hidden_emg])
+class SCModel:
+    def __init__(self, config):
+        self.config = config
+        model_dir = Path(config.hypnodensity_model_dir)
+        converted_path = model_dir.parent.parent / 'modern' / 'ac' / f'{model_dir.name}.npz'
+        if converted_path.is_file():
+            with np.load(converted_path) as data:
+                weights = dict(data)
         else:
-            hidden_combined = tf.concat([hidden_eeg, hidden_eog, hidden_emg], 2)
-        nHid = hidden_combined.get_shape()
+            checkpoint = tf.train.latest_checkpoint(str(model_dir))
+            if checkpoint is None:
+                raise FileNotFoundError(model_dir)
+            weights = convert_checkpoint(checkpoint)
 
-        # Regularization
+        self.convolutions = {}
+        for modality in ('eeg', 'eog', 'emg'):
+            layers = []
+            for i in range(1, 6):
+                name = f'conv{i}{modality}'
+                layers.append(tuple(tf.constant(weights[f'{name}/{key}']) for key in (
+                    'weights', 'bias', 'beta', 'gamma', 'mean', 'variance')))
+            self.convolutions[modality] = layers
 
-        if ac_config.is_training and (
-                ac_config.keep_prob < 1.0):  # should this be ac_config.is_training + ac_config.keep_prob < 1.0
-            iKeepProb = ac_config.keep_prob
-            oKeepProb = ac_config.keep_prob
-        else:
-            iKeepProb = 1
-            oKeepProb = 1
+        self.lstm = tf.keras.layers.LSTM(config.num_hidden, return_sequences=True, unit_forget_bias=False)
+        self.lstm.build((None, None, weights['lstm/kernel'].shape[0]))
+        self.lstm.set_weights([weights['lstm/kernel'], weights['lstm/recurrent_kernel'], weights['lstm/bias']])
+        self.output_weights = tf.constant(weights['output/weights'])
+        self.output_bias = tf.constant(weights['output/bias'])
 
-        # Layer hidden
-        with tf.variable_scope('hidden_hidden') as scope:
-            if ac_config.lstm:
-                cell = tf.nn.rnn_cell.BasicLSTMCell(ac_config.num_hidden, forget_bias=1.0, state_is_tuple=True)
-                cell = tf.nn.rnn_cell.DropoutWrapper(cell, input_keep_prob=iKeepProb, output_keep_prob=oKeepProb)
-                initial_state = tf.nn.rnn_cell.LSTMStateTuple(self._initial_state[:, :ac_config.num_hidden],
-                                                              self._initial_state[:, ac_config.num_hidden:])
-                outputs, final_state = tf.nn.dynamic_rnn(cell, hidden_combined, dtype=tf.float32,
-                                                         initial_state=initial_state)
+    @tf.function(reduce_retracing=True)
+    def encode(self, inputs):
+        # Legacy Conv3D filters have depth one: epochs are independent.
+        # Flattening epochs into the batch allows Metal Conv2D kernels.
+        results = []
+        for modality, start, end, channels, lags, strides in (
+            ('eeg', 0, 400, 2, 200, ((3, 2), (2, 1))),
+            ('eog', 400, 1600, 3, 400, ((4, 2), (2, 1))),
+            ('emg', 1600, 1640, 1, 40, ((2, 2), (2, 1))),
+        ):
+            x = tf.reshape(inputs[:, :, start:end], [-1, self.config.segsize, channels, lags])
+            x = tf.transpose(x, [0, 3, 1, 2])
+            for i, (weights, bias, beta, gamma, mean, variance) in enumerate(self.convolutions[modality]):
+                stride = strides[i] if i < 2 else (1, 1)
+                x = tf.nn.conv2d(x, weights, [1, *stride, 1], padding='SAME')
+                x = tf.nn.bias_add(x, bias)
+                x = tf.nn.relu(tf.nn.batch_normalization(x, mean, variance, beta, gamma, 1e-3))
+                if i == 0:
+                    x = tf.nn.max_pool2d(x, 3, 2, padding='SAME')
+                elif i == 2:
+                    x = tf.nn.max_pool2d(x, 2, 2, padding='SAME')
+            results.append(tf.reduce_mean(tf.reduce_mean(x, axis=1), axis=1))
+        return tf.concat(results, axis=1)
 
-            else:
-                hidden_combined = tf.reshape(hidden_combined, [-1, int(nHid[2])])
-                weights = sc_conv._variable_with_weight_decay('weights', shape=[nHid[2], ac_config.num_hidden],
-                                                              stddev=0.04, wd=0.00001)
-                biases = sc_conv._variable_on_cpu('biases', ac_config.num_hidden, tf.constant_initializer(0.01))
-                outputs = tf.nn.relu(tf.add(tf.matmul(hidden_combined, weights), biases), name=scope.name)
-                # sc_conv._activation_summary(outputs)
-
-        # Layer out
-        with tf.variable_scope('hidden_output') as scope:
-            outputs = tf.reshape(outputs, [-1, ac_config.num_hidden])
-            weights = sc_conv._variable_with_weight_decay('weights', shape=[ac_config.num_hidden, ac_config.num_classes],
-                                                          stddev=0.04, wd=0.00001)
-            biases = sc_conv._variable_on_cpu('biases', ac_config.num_classes, tf.constant_initializer(0.001))
-            logits = tf.add(tf.matmul(outputs, weights), biases, name=scope.name)
-            # sc_conv._activation_summary(logits)
-
-        # Evaluate
-
-        cross_ent = self.intelligent_cost(logits)
-        loss = self.gather_loss()
-        self._loss = loss
-        self._logits = logits
-        self._cross_ent = cross_ent
-        self._softmax = tf.nn.softmax(logits)
-        self._predict = tf.argmax(self._softmax, 1)
-        self._correct = tf.equal(tf.argmax(logits, 1), tf.argmax(self._targets, 1))
-        self._accuracy = tf.reduce_mean(tf.cast(self._correct, tf.float32))
-        self._confidence = tf.reduce_sum(tf.multiply(self._softmax, self._targets), 1);
-        self._baseline = (tf.reduce_mean(self._targets, 0))
-
-        if ac_config.lstm:
-            if tf.__version__ < '1.0':
-                self._final_state = tf.concat(1, [final_state.c, final_state.h])
-            else:
-                self._final_state = tf.concat([final_state.c, final_state.h], 1)
-
-        if not ac_config.is_training:
-            return
-
-        # Optimize
-        optimizer = tf.train.MomentumOptimizer(learning_rate=self._learning_rate, momentum=0.9)
-        variables_averages = tf.train.ExponentialMovingAverage(0.999)
-
-        optimize = optimizer.minimize(self._loss)
-        variables_averages_op = variables_averages.apply(tf.trainable_variables())
-
-        with tf.control_dependencies([optimize, variables_averages_op]):
-            self._train_op = tf.no_op(name='train')
-
-    def intelligent_cost(self, logits):
-        logits = tf.clip_by_value(logits, -1e10, 1e+10)
-        cross_ent = tf.nn.softmax_cross_entropy_with_logits(logits=logits, labels=self._targets)
-        # cross_ent = tf.mul(cross_ent, self._mask)
-        cross_ent = tf.reduce_mean(cross_ent)  # / tf.reduce_sum(self._mask)
-        tf.add_to_collection('losses', cross_ent)
-
-        return cross_ent
-
-    def gather_loss(self):
-
-        loss_averages = tf.train.ExponentialMovingAverage(0.9, name='avg_loss')
-        losses = tf.get_collection('losses')
-        total_loss = tf.add_n(losses, name='total_loss')
-        loss_averages_op = loss_averages.apply(losses + [total_loss])
-
-        # for l in losses + [total_loss]:
-        # Name each loss as '(raw)' and name the moving average version of the loss
-        # as the original loss name.
-
-        # tf.scalar_summary(total_loss.op.name +' (raw)', total_loss)
-        # tf.scalar_summary(total_loss.op.name, loss_averages.average(total_loss))
-
-        return total_loss
-
-    @property
-    def features(self):
-        return self._features
-
-    @property
-    def final_state(self):
-        return self._final_state
-
-    @property
-    def initial_state(self):
-        return self._initial_state
-
-    @property
-    def targets(self):
-        return self._targets
-
-    @property
-    def mask(self):
-        return self._mask
-
-    @property
-    def batch_size(self):
-        return self._batch_size
-
-    @property
-    def learning_rate(self):
-        return self._learning_rate
-
-    @property
-    def cost(self):
-        return self._cost
-
-    @property
-    def loss(self):
-        return self._loss
-
-    @property
-    def cross_ent(self):
-        return self._cross_ent
-
-    @property
-    def accuracy(self):
-        return self._accuracy
-
-    @property
-    def baseline(self):
-        return self._baseline
-
-    @property
-    def train_op(self):
-        return self._train_op
-
-    @property
-    def predict(self):
-        return self._predict
-
-    @property
-    def logits(self):
-        return self._logits
-
-    @property
-    def confidence(self):
-        return self._confidence
-
-    @property
-    def ar_prob(self):
-        return self._ar_prob
-
-    @property
-    def softmax(self):
-        return self._softmax
+    def logits(self, inputs, epochs_per_batch=64):
+        # Bound intermediate GPU memory while preserving the original LSTM sequence.
+        step = epochs_per_batch * self.config.segsize
+        encoded = [self.encode(tf.convert_to_tensor(inputs[:, i:i + step], dtype=tf.float32))
+                   for i in range(0, inputs.shape[1], step)]
+        sequence = tf.expand_dims(tf.concat(encoded, axis=0), axis=0)
+        hidden = self.lstm(sequence, training=False)
+        return (tf.matmul(hidden[0], self.output_weights) + self.output_bias).numpy()
