@@ -42,6 +42,43 @@ virtual environment. Use a copy of the EDF and its preprocessing cache when
 comparing with a legacy run because outputs are saved alongside the input EDF.
 For a fresh staging run, ensure there is no existing hypnodensity cache.
 
+### Process a directory of EDFs
+
+Create a JSON channel mapping, starting from `channels.example.json`. Channel
+values can be zero-based EDF channel indices or exact EDF signal labels.
+For example, when the recordings use these labels:
+
+```json
+{
+  "centrals": ["C3-A2", "C4-A1"],
+  "occipitals": ["O1-A2", "O2-A1"],
+  "eog_l": "EOG-L",
+  "eog_r": "EOG-R",
+  "chin_emg": "Chin EMG"
+}
+```
+
+A single central or occipital channel can be specified with `central` or
+`occipital`. The mapping is resolved against each EDF independently, so label
+mappings also support recordings with different channel ordering.
+
+```sh
+.venv/bin/python batch_process.py /path/to/edfs /path/to/output --channels channels.json
+```
+
+The script processes `.edf` and `.EDF` files in the input directory in sequence.
+Each successful recording gets its own directory named after its filename stem,
+with the diagnosis, hypnogram, hypnodensity text and plot, caches, resolved
+channel mapping (`run.json`), and processing log. The source EDF is accessed via
+a temporary symlink, so no input recording is copied or modified.
+
+After processing, `output/summary.csv` contains the columns `filename`, `score`,
+and `diagnosis`, including diagnoses from previously completed output folders.
+A matching completed recording is skipped on subsequent runs. If an existing
+recording's input or mapping changed, use a different output directory or move
+its old result directory before retrying. Failed recordings are reported at the
+end and their logs remain in hidden temporary directories in the output folder.
+
 The original preprocessing, feature extraction, ensemble scaling, and 1000-epoch
 recurrent state reset are preserved. The convolution kernels have depth one,
 so the port uses equivalent 2D convolutions on independent epochs in bounded

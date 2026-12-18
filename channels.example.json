@@ -1,0 +1,7 @@
+{
+  "centrals": [3, 4],
+  "occipitals": [5, 6],
+  "eog_l": 7,
+  "eog_r": 8,
+  "chin_emg": 9
+}
