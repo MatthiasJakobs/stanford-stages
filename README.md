@@ -1,10 +1,12 @@
 # Stanford Stages
 
-Automated sleep staging scoring and narcolepsy identification.
+Automated sleep staging scoring and narcolepsy screening.
+
+This independent modernization of the [original Stanford Stages repository](https://github.com/Stanford-STAGES/stanford-stages/tree/manuscript) ports the published inference pipeline to TensorFlow 2 and adds batch processing. The original model architecture, trained parameters, preprocessing and feature extraction form the basis of this implementation. Please cite Stephansen et al. (2018), as described below.
 
 ## Modern TensorFlow inference
 
-This branch runs the published 16-model inference ensemble on TensorFlow 2 and
+The published 16-model inference ensemble runs on TensorFlow 2.18.1 and
 Keras, with Apple Silicon GPU acceleration through `tensorflow-metal`.
 The supported Python version is 3.12, the newest version with official Apple
 Metal wheels for this TensorFlow stack. CPU inference is also supported.
@@ -17,6 +19,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
 Download or copy the original `ml/ac` and `ml/gp` directories as described below.
+Model archives and converted inference weights are distributed separately from this repository.
 Convert all 16 network checkpoints and 80 Gaussian-process folds once:
 
 ```sh
@@ -59,7 +62,10 @@ For example, when the recordings use these labels:
 ```
 
 A single central or occipital channel can be specified with `central` or
-`occipital`. The mapping is resolved against each EDF independently, so label
+`occipital`. Both EOG channels and one chin EMG channel are required.
+The [AASM example](channels.aasm.json) uses common Nox EDF labels for conventional PSG.
+The [SAS example](channels.sas.json) uses frontal EEG substitutions and temporalis EMG.
+The SAS mapping is experimental and has not been validated for narcolepsy screening. The mapping is resolved against each EDF independently, so label
 mappings also support recordings with different channel ordering.
 
 ```sh
@@ -90,9 +96,21 @@ Validate numerical conversion against the original checkpoint operations:
 .venv/bin/python compare_checkpoint.py
 ```
 
-The example score for all models is `0.1658`, as reported by the original
-repository. The converted networks were verified against original 3D
-convolution and BasicLSTMCell equations on deterministic test data.
+The converted networks were verified against the original 3D convolution and
+BasicLSTMCell equations on deterministic test data. The CHP040 public example
+was also processed from its raw EDF and from a legacy preprocessing cache.
+
+| Validation | Result |
+| --- | --- |
+| Original published CHP040 score | 0.1658 |
+| Modern pipeline score (fresh EDF, all 16 models) | 0.1658 |
+| Maximum absolute logit difference for converted networks | 5.25 × 10⁻⁶ |
+| Hypnogram agreement (fresh EDF vs. legacy preprocessing cache) | 2,143 / 2,143 epochs |
+
+These are software equivalence checks for the published example and original
+checkpoint equations. Clinical performance on new recordings and alternative
+montages requires independent validation. Keep patient recordings, generated
+results, and their caches outside version control.
 
 # Initial configuration
 
@@ -116,11 +134,11 @@ The sleep study CHP_040.edf is may be used to verify your setup.  It can be down
 1. [Mirror 1](https://stanfordmedicine.box.com/shared/static/0lvvyaprzinzz7dult87t7hr96s2dnqq.edf) [380 MB]
 2. [Mirror 2](https://www.informaton.org/narco/ml/validation/CHP040.edf) [380 MB]
 
-The sleep study may be placed in any directory.  Edit the shell script <i>verify_chp_040.sh</i> so that the absolute pathname for CHP040.edf is given for the FILENAME variable.  In this example, it is assumed to have been saved to the directory `/Users/unknown/data/sleep/narcoTest/` and so the the FILENAME variable should be set as follows:
+Pass the EDF path directly to the verification script:
 
-<pre><code>FILENAME="/Users/unknown/data/sleep/narcoTest/CHP040.edf"</code></pre>
-
-See the single model validation configuration
+```sh
+sh verify_chp_040.sh /path/to/CHP040.edf
+```
 
 ### Using one model (quick check)
 
@@ -306,7 +324,7 @@ the .EDF file header.
 
 ## Licensing and Attribution
 
-This software is licensed under the Creative Commons CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/).  
+This software retains the original Creative Commons Attribution 4.0 International license ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/); see [LICENSE](LICENSE)). The original project and authors are credited below. This fork includes changes for TensorFlow 2/Keras inference, checkpoint conversion, Apple Metal acceleration, modern dependencies, and batch processing.
 
 Include the following citation when attributing use of this software:
 

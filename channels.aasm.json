@@ -1,0 +1,7 @@
+{
+  "centrals": ["C3-M2", "C4-M1"],
+  "occipitals": ["O1-M2", "O2-M1"],
+  "eog_l": "E1-M2",
+  "eog_r": "E2-M1",
+  "chin_emg": "1-2"
+}

@@ -1,0 +1,7 @@
+{
+  "centrals": ["AF3-E3E4", "AF4-E3E4"],
+  "occipitals": ["AF7-E3E4", "AF8-E3E4"],
+  "eog_l": "E3-AFZ",
+  "eog_r": "E2-AFZ",
+  "chin_emg": "EMG.Temporalis-L"
+}

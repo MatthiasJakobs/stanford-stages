@@ -26,3 +26,24 @@ CHP040.hypnogram.*
 CHP040.diagnosis.*
 ml/modern/
 fresh-validation/
+
+# Local recordings, reports, and generated results
+.DS_Store
+__pycache__/
+*.edf
+*.EDF
+*.bdf
+*.BDF
+*.pkl
+*.hypnogram.txt
+*.hypnodensity.txt
+*.hypnodensity.png
+*.diagnosis.txt
+/narco-patients/
+/narco-reports/
+/output/
+/testing/
+/edf_matches.csv
+/summary.csv
+.env
+.env.*
